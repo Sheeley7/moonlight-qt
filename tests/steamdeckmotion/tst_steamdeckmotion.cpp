@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Exercises the Steam Deck motion module's SDL-free core (steamdeckmotion.h) with a virtual
-// clock: the state report decoder against SDL's Steam Deck driver conventions, the "IMU on"
-// feature report against Dolphin's bytes, pad matching, and the link's keep-alive, rate,
-// focus and detach rules. No SDL, no device.
+// Exercises the Steam Deck module's SDL-free core (steamdeckmotion.h) with a virtual clock: the
+// state report decoder against SDL's Steam Deck driver conventions, the "IMU on" feature report
+// against Dolphin's bytes, pad matching, the link's keep-alive, rate, focus and detach rules for
+// motion, and its button merging and trackpad rules for the extras. No SDL, no device.
 #include "../../app/streaming/input/steamdeck/steamdeckmotion.h"
 
 #include <cmath>
@@ -94,10 +94,24 @@ static void testClassify()
     check(classifyPad(0x28de, 0x1302, false) == PadKind::Other, "pads: a Steam Controller (2026) is not ours");
 }
 
+static SteamDeckMotionLink::Features features(bool motion, bool extras)
+{
+    SteamDeckMotionLink::Features f;
+    f.motion = motion;
+    f.extras = extras;
+    return f;
+}
+
 struct Harness {
     std::vector<Sent> sent;
     SteamDeckMotionLink link;
-    Harness() : link([this](uint8_t n, uint8_t t, float x, float y, float z) { sent.push_back({n, t, x, y, z}); }) {}
+    Harness() : link(features(true, false), sinks()) {}
+    SteamDeckMotionLink::Sinks sinks()
+    {
+        SteamDeckMotionLink::Sinks s;
+        s.motion = [this](uint8_t n, uint8_t t, float x, float y, float z) { sent.push_back({n, t, x, y, z}); };
+        return s;
+    }
     // Feeds 250 Hz reports from start to end (ms) with a slowly changing gyro.
     void feed(uint64_t start, uint64_t end, int16_t gx = 1000)
     {
@@ -272,12 +286,275 @@ static void testLink()
     }
 }
 
+// ----- extras: grips, pad clicks, stick touch, trigger full pull, trackpads -----
+
+struct DeckInput {
+    uint32_t lo = 0, hi = 0;                 // ulButtonsL, ulButtonsH
+    int16_t lpx = 0, lpy = 0, rpx = 0, rpy = 0;
+    uint16_t lpp = 0, rpp = 0;               // pad pressures
+    bool imuOff = false;
+};
+
+static std::vector<uint8_t> deckReport(const DeckInput& in)
+{
+    std::vector<uint8_t> r = in.imuOff ? deckReport(0, 0, 0, 0, 0, 0) : deckReport(0, -16384, 0, 0, 0, 0);
+    for (int i = 0; i < 4; i++) {
+        r[8 + i] = (uint8_t)(in.lo >> (8 * i));
+        r[12 + i] = (uint8_t)(in.hi >> (8 * i));
+    }
+    put16(&r[16], in.lpx); put16(&r[18], in.lpy);
+    put16(&r[20], in.rpx); put16(&r[22], in.rpy);
+    put16(&r[56], (int16_t)in.lpp); put16(&r[58], (int16_t)in.rpp);
+    return r;
+}
+
+// SDL's SteamDeckButtons
+const uint32_t L_R2 = 0x1, L_L2 = 0x2, L_L5 = 0x8000, L_R5 = 0x10000, L_LPAD_CLICK = 0x20000,
+    L_RPAD_CLICK = 0x40000, L_LPAD_TOUCH = 0x80000, L_RPAD_TOUCH = 0x100000, L_A = 0x80;
+const uint32_t H_L4 = 0x200, H_R4 = 0x400, H_LSTICK_TOUCH = 0x4000, H_RSTICK_TOUCH = 0x8000, H_QAM = 0x40000;
+
+static void testExtrasDecoder()
+{
+    Sample s;
+    DeckInput in;
+    in.hi = H_R4 | H_L4 | H_LSTICK_TOUCH | H_RSTICK_TOUCH | H_QAM;
+    in.lo = L_R5 | L_L5 | L_L2 | L_R2 | L_A;
+    std::vector<uint8_t> r = deckReport(in);
+    check(decodeReport(r.data(), (int)r.size(), s), "extras decoder: accepts the report");
+    check(s.extraButtons == (PADDLE1 | PADDLE2 | PADDLE3 | PADDLE4 | LEFT_STICK_TOUCH | RIGHT_STICK_TOUCH
+                             | LEFT_TRIGGER_CLICK | RIGHT_TRIGGER_CLICK),
+          "extras decoder: grips as paddles 1-4, stick touch, trigger full pull; A and QAM left to Steam");
+
+    in = DeckInput();
+    in.hi = H_R4;
+    r = deckReport(in);
+    decodeReport(r.data(), (int)r.size(), s);
+    check(s.extraButtons == PADDLE1, "extras decoder: R4 is paddle 1 (Xbox Elite upper right)");
+    in.hi = H_L4; r = deckReport(in); decodeReport(r.data(), (int)r.size(), s);
+    check(s.extraButtons == PADDLE2, "extras decoder: L4 is paddle 2 (upper left)");
+    in.hi = 0; in.lo = L_R5; r = deckReport(in); decodeReport(r.data(), (int)r.size(), s);
+    check(s.extraButtons == PADDLE3, "extras decoder: R5 is paddle 3 (lower right)");
+    in.lo = L_L5; r = deckReport(in); decodeReport(r.data(), (int)r.size(), s);
+    check(s.extraButtons == PADDLE4, "extras decoder: L5 is paddle 4 (lower left)");
+
+    in = DeckInput();
+    in.lo = L_LPAD_CLICK;
+    r = deckReport(in); decodeReport(r.data(), (int)r.size(), s);
+    check(s.extraButtons == (LEFT_PAD_CLICK | TOUCHPAD_CLICK), "extras decoder: left pad click, also as the touchpad button");
+    in.lo = L_RPAD_CLICK;
+    r = deckReport(in); decodeReport(r.data(), (int)r.size(), s);
+    check(s.extraButtons == (RIGHT_PAD_CLICK | TOUCHPAD_CLICK), "extras decoder: right pad click, also as the touchpad button");
+
+    in = DeckInput();
+    in.lo = L_LPAD_TOUCH;
+    in.lpx = 16384; in.lpy = 16384; in.lpp = 16384;    // right of centre, above centre, half pressure
+    in.rpx = -32768; in.rpy = -32768;                   // not touched
+    r = deckReport(in); decodeReport(r.data(), (int)r.size(), s);
+    check(s.pads[0].touched && !s.pads[1].touched, "extras decoder: touch bits per pad");
+    check(near(s.pads[0].x, 0.75f) && near(s.pads[0].y, 0.25f), "extras decoder: SDL's pad coordinates, (0,0) top left");
+    check(near(s.pads[0].pressure, 0.5f), "extras decoder: pressure 0..1");
+
+    in = DeckInput();
+    in.imuOff = true;
+    in.hi = H_R4;
+    r = deckReport(in); decodeReport(r.data(), (int)r.size(), s);
+    check(s.imuOff && s.extraButtons == PADDLE1, "extras decoder: buttons decode with the IMU off");
+}
+
+struct State { int16_t number, mask; int buttons; uint8_t lt, rt; int16_t lsX, lsY, rsX, rsY; };
+struct Touch { uint8_t number, type, pad; uint32_t pointer; float x, y, pressure; };
+
+struct ExtrasHarness {
+    std::vector<Sent> motion;
+    std::vector<State> states;
+    std::vector<Touch> touches;
+    SteamDeckMotionLink link;
+    explicit ExtrasHarness(bool withMotion = true) : link(features(withMotion, true), sinks()) {}
+    SteamDeckMotionLink::Sinks sinks()
+    {
+        SteamDeckMotionLink::Sinks s;
+        s.motion = [this](uint8_t n, uint8_t t, float x, float y, float z) { motion.push_back({n, t, x, y, z}); };
+        s.state = [this](int16_t n, int16_t m, int b, uint8_t lt, uint8_t rt, int16_t a, int16_t bb, int16_t c, int16_t d) {
+            states.push_back({n, m, b, lt, rt, a, bb, c, d});
+        };
+        s.touch = [this](uint8_t n, uint8_t t, uint8_t pad, uint32_t p, float x, float y, float pr) {
+            touches.push_back({n, t, pad, p, x, y, pr});
+        };
+        return s;
+    }
+    void report(const DeckInput& in, uint64_t t = 0)
+    {
+        std::vector<uint8_t> r = deckReport(in);
+        link.handleReport(r.data(), (int)r.size(), t);
+    }
+};
+
+static void testExtrasButtons()
+{
+    {
+        ExtrasHarness h;
+        h.link.attach(0);
+        DeckInput grip;
+        grip.hi = H_R4;
+        h.report(grip);
+        check(h.states.empty(), "extras: nothing re-sent before Moonlight sent the pad's first state");
+        h.link.sendPadState(0, 0x1, 0x1000 /* A */, 10, 20, 1, 2, 3, 4);
+        check(h.states.size() == 1 && h.states[0].buttons == (0x1000 | (int)PADDLE1),
+              "extras: a held grip goes out with the pad's next state");
+
+        h.states.clear();
+        h.report(grip, 4);
+        check(h.states.empty(), "extras: an unchanged grip is not re-sent");
+        DeckInput none;
+        h.report(none, 8);
+        check(h.states.size() == 1 && h.states[0].buttons == 0x1000, "extras: grip released, Steam's buttons kept");
+        const State& st = h.states[0];
+        check(st.number == 0 && st.mask == 0x1 && st.lt == 10 && st.rt == 20 && st.lsX == 1 && st.lsY == 2
+              && st.rsX == 3 && st.rsY == 4,
+              "extras: the re-send repeats Steam's pad state exactly");
+
+        h.states.clear();
+        DeckInput click;
+        click.lo = L_LPAD_CLICK;
+        h.report(click, 12);
+        check(h.states.size() == 1 && h.states[0].buttons == (0x1000 | (int)(LEFT_PAD_CLICK | TOUCHPAD_CLICK)),
+              "extras: a pad click is sent at once");
+        h.link.sendPadState(0, 0x1, 0, 0, 0, 0, 0, 0, 0);
+        check(h.states.back().buttons == (int)(LEFT_PAD_CLICK | TOUCHPAD_CLICK),
+              "extras: a Steam button release keeps the held click");
+    }
+    {
+        ExtrasHarness h;
+        h.link.attach(1);
+        DeckInput grip;
+        grip.hi = H_L4;
+        h.report(grip);
+        h.link.sendPadState(0, 0x3, 0x2000, 0, 0, 0, 0, 0, 0);
+        check(h.states.size() == 1 && h.states[0].number == 0 && h.states[0].buttons == 0x2000,
+              "extras: another player's state passes through untouched");
+        h.link.sendPadState(1, 0x3, 0, 0, 0, 0, 0, 0, 0);
+        h.link.setGamepadMask(0x7);
+        h.states.clear();
+        h.report(DeckInput());
+        check(h.states.size() == 1 && h.states[0].number == 1 && h.states[0].mask == 0x7,
+              "extras: a re-send carries the newest gamepad mask");
+    }
+    {
+        ExtrasHarness h;
+        h.link.attach(0);
+        h.link.sendPadState(0, 0x1, 0, 0, 0, 0, 0, 0, 0);
+        DeckInput grip;
+        grip.hi = H_R4;
+        grip.imuOff = true;
+        h.states.clear();
+        h.report(grip);
+        check(h.states.size() == 1 && h.states[0].buttons == (int)PADDLE1, "extras: grips work while Steam has the IMU off");
+    }
+    {
+        ExtrasHarness h;
+        h.link.attach(0);
+        h.link.sendPadState(0, 0x1, 0x1000, 0, 0, 0, 0, 0, 0);
+        DeckInput grip;
+        grip.hi = H_R4;
+        h.report(grip);
+        h.states.clear();
+        h.link.setSuppressed(true);
+        check(h.states.size() == 1 && h.states[0].buttons == 0x1000, "extras: focus loss releases a held grip");
+        h.report(grip, 4);
+        check(h.states.size() == 1, "extras: nothing while suppressed");
+        h.link.setSuppressed(false);
+        h.report(grip, 8);
+        check(h.states.size() == 2 && h.states[1].buttons == (0x1000 | (int)PADDLE1), "extras: grips resume on focus");
+
+        h.states.clear();
+        h.link.detach();
+        check(h.states.size() == 1 && h.states[0].number == 0 && h.states[0].buttons == 0x1000,
+              "extras: detach releases a held grip");
+        h.report(grip, 12);
+        check(h.states.size() == 1, "extras: nothing after detach");
+    }
+    {
+        ExtrasHarness h(false);
+        h.link.attach(0);
+        h.link.setRate(0, MOTION_GYRO, 100);
+        check(!h.link.keepAliveDue(0), "extras only: the IMU is left to Steam");
+        h.link.sendPadState(0, 0x1, 0, 0, 0, 0, 0, 0, 0);
+        DeckInput grip;
+        grip.hi = H_R4;
+        for (uint64_t t = 0; t < 100; t += 4) h.report(grip, t);
+        check(h.motion.empty(), "extras only: no motion is sent");
+        check(h.states.size() == 2 && h.states[1].buttons == (int)PADDLE1, "extras only: grips are sent");
+    }
+    {
+        int buttons = -1;
+        SteamDeckMotionLink plain(features(true, false), SteamDeckMotionLink::Sinks{
+            nullptr,
+            [&buttons](int16_t, int16_t, int b, uint8_t, uint8_t, int16_t, int16_t, int16_t, int16_t) { buttons = b; },
+            nullptr });
+        plain.attach(0);
+        plain.sendPadState(0, 0x1, 0x1000, 0, 0, 0, 0, 0, 0);
+        DeckInput grip;
+        grip.hi = H_R4;
+        std::vector<uint8_t> r = deckReport(grip);
+        plain.handleReport(r.data(), (int)r.size(), 0);
+        check(buttons == 0x1000, "motion only: grips are not added");
+    }
+}
+
+static void testExtrasPads()
+{
+    ExtrasHarness h;
+    h.link.attach(0);
+    DeckInput in;
+    in.lo = L_LPAD_TOUCH;
+    in.lpx = 0; in.lpy = 0; in.lpp = 8192;   // centre of the left pad
+    h.report(in, 0);
+    check(h.touches.size() == 1 && h.touches[0].type == TOUCH_DOWN && h.touches[0].pad == 0 && h.touches[0].pointer == 0,
+          "pads: left pad touch is finger 0 down on touchpad 0");
+    check(near(h.touches[0].x, 0.25f) && near(h.touches[0].y, 0.5f) && near(h.touches[0].pressure, 0.25f),
+          "pads: left pad in the left half of the touchpad");
+    h.report(in, 4);
+    check(h.touches.size() == 1, "pads: a resting finger is not repeated");
+    in.lpx = 32767;
+    h.report(in, 8);
+    check(h.touches.size() == 2 && h.touches[1].type == TOUCH_MOVE && near(h.touches[1].x, 0.5f, 0.01f),
+          "pads: a moving finger is a move, still in the left half");
+
+    in.lo = L_LPAD_TOUCH | L_RPAD_TOUCH;
+    in.rpx = -32768; in.rpy = 32767;          // top left corner of the right pad
+    h.report(in, 12);
+    check(h.touches.size() == 3 && h.touches[2].type == TOUCH_DOWN && h.touches[2].pointer == 1
+          && near(h.touches[2].x, 0.5f) && near(h.touches[2].y, 0.0f, 0.01f),
+          "pads: right pad is finger 1, from the middle of the touchpad");
+
+    in.lo = L_RPAD_TOUCH;
+    h.report(in, 16);
+    check(h.touches.size() == 4 && h.touches[3].type == TOUCH_UP && h.touches[3].pointer == 0,
+          "pads: lifting the left finger is an up for finger 0");
+
+    h.link.setSuppressed(true);
+    check(h.touches.size() == 5 && h.touches[4].type == TOUCH_UP && h.touches[4].pointer == 1,
+          "pads: focus loss lifts the right finger");
+    h.report(in, 20);
+    check(h.touches.size() == 5, "pads: nothing while suppressed");
+    h.link.setSuppressed(false);
+    h.report(in, 24);
+    check(h.touches.size() == 6 && h.touches[5].type == TOUCH_DOWN, "pads: touch comes back as a new down");
+    h.link.detach();
+    check(h.touches.size() == 7 && h.touches[6].type == TOUCH_UP, "pads: detach lifts the finger");
+    SteamDeckMotionLink::Stats s = h.link.takeStats();
+    check(s.touchEvents == 7, "pads: counted in the stats");
+}
+
 int main()
 {
     testDecoder();
     testImuOnReport();
     testClassify();
     testLink();
+    testExtrasDecoder();
+    testExtrasButtons();
+    testExtrasPads();
     printf("%d checks, %d failed\n", g_Checks, g_Failed);
     return g_Failed ? 1 : 0;
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Device and reader thread for the Steam Deck motion module (steamdeckmotion.h). SDL's hidapi
+// Device and reader thread for the Steam Deck module (steamdeckmotion.h). SDL's hidapi
 // (SDL_hid_*, SDL 2.0.18 on) opens the Deck's controller interface next to Steam, which keeps
 // reading it as well; this side only reads state reports and sends the "IMU on" setting.
 // Linux only: that is where the Deck's built-in controls and Steam's virtual pads live.
@@ -27,7 +27,7 @@
 class SteamDeckMotionRunner {
 public:
     // Looks for the Deck's controls and starts the reader thread when they are there.
-    explicit SteamDeckMotionRunner(SteamDeckMotionLink::MotionSink sink);
+    SteamDeckMotionRunner(SteamDeckMotionLink::Features features, SteamDeckMotionLink::Sinks sinks);
     // Stops the thread and closes the device. Nothing is sent to the host afterwards.
     ~SteamDeckMotionRunner();
 

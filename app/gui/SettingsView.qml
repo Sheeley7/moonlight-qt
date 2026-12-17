@@ -2459,6 +2459,26 @@ FocusScope {
                 }
 
                 ConsoleCheckBox {
+                    id: steamDeckExtrasCheck
+                    hoverEnabled: true
+                    width: parent.width
+                    visible: Qt.platform.os === "linux"
+                    text: qsTr("Steam Deck: send the back grips, trackpads and stick touch")
+                    font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
+                    checked: StreamingPreferences.steamDeckExtras
+                    onCheckedChanged: {
+                        StreamingPreferences.steamDeckExtras = checked
+                    }
+
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 10000
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
+                    ToolTip.text: qsTr("Adds the Deck's four back grips, both trackpads (touch, pressure and click) and stick touch to the controller Steam Input gives Moonlight. Buttons, sticks and your Steam Input layout are unchanged.") + " " +
+                                  qsTr("Leave the back grips and trackpads unbound in the Deck's Steam Input layout for Moonlight, or the host gets them twice.") + "\n\n" +
+                                  qsTr("Vibepollo with its virtual gamepad driver then creates a Steam Controller on the host; other hosts create a DualShock 4 with the trackpads on its touchpad and no back grips.")
+                }
+
+                ConsoleCheckBox {
                     id: steamControllerSplitPadsCheck
                     hoverEnabled: true
                     width: parent.width

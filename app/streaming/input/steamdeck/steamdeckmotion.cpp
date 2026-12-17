@@ -9,11 +9,31 @@ namespace SteamDeckMotion {
 
 namespace {
 
-// Deck state report layout (SDL's SteamDeckStatePacket_t after the 4-byte header, packed):
-// accelerometer X/Y/Z at bytes 24..29, gyroscope X/Y/Z at 30..35, little-endian int16.
-const int ACCEL_OFFSET = 24;
-const int GYRO_OFFSET = 30;
+// Deck state report layout (SDL's SteamDeckStatePacket_t after the 4-byte header, packed).
+const int BUTTONS_L_OFFSET = 8;
+const int BUTTONS_H_OFFSET = 12;
+const int LEFT_PAD_OFFSET = 16;            // X, Y
+const int RIGHT_PAD_OFFSET = 20;           // X, Y
+const int ACCEL_OFFSET = 24;               // X, Y, Z
+const int GYRO_OFFSET = 30;                // X, Y, Z
+const int LEFT_PAD_PRESSURE_OFFSET = 56;
+const int RIGHT_PAD_PRESSURE_OFFSET = 58;
 const int MIN_REPORT_LENGTH = 60;
+
+// Button bits (SDL's SteamDeckButtons): ulButtonsL ...
+const uint32_t L_R2 = 0x00000001;          // trigger pulled fully
+const uint32_t L_L2 = 0x00000002;
+const uint32_t L_L5 = 0x00008000;
+const uint32_t L_R5 = 0x00010000;
+const uint32_t L_LEFT_PAD_CLICK = 0x00020000;
+const uint32_t L_RIGHT_PAD_CLICK = 0x00040000;
+const uint32_t L_LEFT_PAD_TOUCH = 0x00080000;
+const uint32_t L_RIGHT_PAD_TOUCH = 0x00100000;
+// ... and ulButtonsH.
+const uint32_t H_L4 = 0x00000200;
+const uint32_t H_R4 = 0x00000400;
+const uint32_t H_LEFT_STICK_TOUCH = 0x00004000;
+const uint32_t H_RIGHT_STICK_TOUCH = 0x00008000;
 
 // Firmware full scale: gyro +/-2000 deg/s, accelerometer +/-2 g.
 const float GYRO_DPS_PER_COUNT = 2000.0f / 32768.0f;
@@ -32,11 +52,37 @@ int16_t s16(const uint8_t* p)
     return (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
+uint16_t u16(const uint8_t* p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+uint32_t u32(const uint8_t* p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+float clamp01(float v)
+{
+    return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
+}
+
 uint16_t periodFor(uint16_t reportRateHz)
 {
     // As the SDL pads do: keep 1 Hz representable, 0 = off, round up so millisecond
     // decimation never exceeds the requested rate.
     return reportRateHz ? (uint16_t)((1000u + reportRateHz - 1u) / reportRateHz) : 0;
+}
+
+PadTouch decodePad(const uint8_t* report, bool touched, int offset, int pressureOffset)
+{
+    // SDL's Steam Deck driver: (0,0) top left, Y flipped from the firmware's up-positive.
+    PadTouch pad;
+    pad.touched = touched;
+    pad.x = clamp01(s16(report + offset) / 65536.0f + 0.5f);
+    pad.y = clamp01(-(float)s16(report + offset + 2) / 65536.0f + 0.5f);
+    pad.pressure = clamp01(u16(report + pressureOffset) / 32768.0f);
+    return pad;
 }
 
 }
@@ -58,6 +104,26 @@ bool decodeReport(const uint8_t* report, int length, Sample& out)
     out.accel[1] = az * ACCEL_MS2_PER_COUNT;
     out.accel[2] = -ay * ACCEL_MS2_PER_COUNT;
     out.imuOff = !ax && !ay && !az && !gx && !gy && !gz;
+
+    // The extras, as the Steam Controller (2026) driver encodes its own: grips in Xbox Elite
+    // paddle order (P1 upper right, P2 upper left, P3 lower right, P4 lower left), a pad click
+    // also as the touchpad button.
+    const uint32_t lo = u32(report + BUTTONS_L_OFFSET);
+    const uint32_t hi = u32(report + BUTTONS_H_OFFSET);
+    uint32_t extras = 0;
+    if (hi & H_R4) extras |= PADDLE1;
+    if (hi & H_L4) extras |= PADDLE2;
+    if (lo & L_R5) extras |= PADDLE3;
+    if (lo & L_L5) extras |= PADDLE4;
+    if (lo & L_LEFT_PAD_CLICK) extras |= LEFT_PAD_CLICK | TOUCHPAD_CLICK;
+    if (lo & L_RIGHT_PAD_CLICK) extras |= RIGHT_PAD_CLICK | TOUCHPAD_CLICK;
+    if (hi & H_LEFT_STICK_TOUCH) extras |= LEFT_STICK_TOUCH;
+    if (hi & H_RIGHT_STICK_TOUCH) extras |= RIGHT_STICK_TOUCH;
+    if (lo & L_L2) extras |= LEFT_TRIGGER_CLICK;
+    if (lo & L_R2) extras |= RIGHT_TRIGGER_CLICK;
+    out.extraButtons = extras;
+    out.pads[0] = decodePad(report, (lo & L_LEFT_PAD_TOUCH) != 0, LEFT_PAD_OFFSET, LEFT_PAD_PRESSURE_OFFSET);
+    out.pads[1] = decodePad(report, (lo & L_RIGHT_PAD_TOUCH) != 0, RIGHT_PAD_OFFSET, RIGHT_PAD_PRESSURE_OFFSET);
     return true;
 }
 
@@ -103,8 +169,8 @@ void logMessage(const char* format, ...)
 
 using namespace SteamDeckMotion;
 
-SteamDeckMotionLink::SteamDeckMotionLink(MotionSink sink)
-    : m_Sink(std::move(sink))
+SteamDeckMotionLink::SteamDeckMotionLink(Features features, Sinks sinks)
+    : m_Features(features), m_Sinks(std::move(sinks))
 {
 }
 
@@ -114,12 +180,16 @@ void SteamDeckMotionLink::attach(uint8_t controllerNumber)
     std::lock_guard<std::mutex> lock(m_Mutex);
     if (m_Number >= 0 && m_Number != controllerNumber) {
         zeroGyroLocked();
+        releaseExtrasLocked();
     }
     m_Number = controllerNumber;
     m_GyroSent = false;
     m_HaveLastGyro = false;
     m_HaveLastAccel = false;
     m_KeepAliveSent = false;   // switch the IMU on right away if the host already wants motion
+    m_HavePadState = false;
+    m_ExtraButtons = 0;
+    m_Touched[0] = m_Touched[1] = false;
 }
 
 void SteamDeckMotionLink::detach()
@@ -127,7 +197,9 @@ void SteamDeckMotionLink::detach()
     std::lock_guard<std::mutex> lock(m_Mutex);
     if (m_Number < 0) return;
     zeroGyroLocked();
+    releaseExtrasLocked();
     m_Number = -1;
+    m_HavePadState = false;
 }
 
 int SteamDeckMotionLink::controllerNumber() const
@@ -161,6 +233,7 @@ void SteamDeckMotionLink::setSuppressed(bool suppressed)
     std::lock_guard<std::mutex> lock(m_Mutex);
     if (suppressed && !m_Suppressed) {
         zeroGyroLocked();
+        releaseExtrasLocked();
     }
     m_Suppressed = suppressed;
 }
@@ -171,13 +244,96 @@ void SteamDeckMotionLink::setKeepImuOn(bool keepImuOn)
     m_KeepImuOn = keepImuOn;
 }
 
+void SteamDeckMotionLink::sendPadState(int16_t controllerNumber, int16_t activeGamepadMask, int buttonFlags,
+                                       uint8_t leftTrigger, uint8_t rightTrigger, int16_t leftStickX,
+                                       int16_t leftStickY, int16_t rightStickX, int16_t rightStickY)
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    m_Mask = activeGamepadMask;
+    if (m_Features.extras && controllerNumber == m_Number) {
+        m_PadState.buttons = buttonFlags;
+        m_PadState.lt = leftTrigger;
+        m_PadState.rt = rightTrigger;
+        m_PadState.lsX = leftStickX;
+        m_PadState.lsY = leftStickY;
+        m_PadState.rsX = rightStickX;
+        m_PadState.rsY = rightStickY;
+        m_HavePadState = true;
+        buttonFlags |= (int)m_ExtraButtons;
+    }
+    if (m_Sinks.state) {
+        m_Sinks.state(controllerNumber, activeGamepadMask, buttonFlags, leftTrigger, rightTrigger,
+                      leftStickX, leftStickY, rightStickX, rightStickY);
+    }
+}
+
+void SteamDeckMotionLink::setGamepadMask(int16_t activeGamepadMask)
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    m_Mask = activeGamepadMask;
+}
+
 void SteamDeckMotionLink::zeroGyroLocked()
 {
-    if (m_Number >= 0 && m_GyroSent && m_Sink) {
-        m_Sink((uint8_t)m_Number, MOTION_GYRO, 0.0f, 0.0f, 0.0f);
+    if (m_Number >= 0 && m_GyroSent && m_Sinks.motion) {
+        m_Sinks.motion((uint8_t)m_Number, MOTION_GYRO, 0.0f, 0.0f, 0.0f);
     }
     m_GyroSent = false;
     m_HaveLastGyro = false;
+}
+
+void SteamDeckMotionLink::releaseExtrasLocked()
+{
+    if (m_Number < 0) return;
+    for (int pad = 0; pad < 2; pad++) {
+        if (m_Touched[pad]) {
+            PadTouch lifted = {};
+            updatePadLocked(pad, lifted);
+        }
+    }
+    setExtraButtonsLocked(0);
+}
+
+void SteamDeckMotionLink::setExtraButtonsLocked(uint32_t extras)
+{
+    if (extras == m_ExtraButtons) return;
+    m_ExtraButtons = extras;
+    m_Stats.buttonChanges++;
+    sendStateLocked();
+}
+
+void SteamDeckMotionLink::sendStateLocked()
+{
+    // Before Moonlight has sent the pad's first state there is nothing to add the extras to;
+    // they go out with that first state.
+    if (m_Number < 0 || !m_HavePadState || !m_Sinks.state) return;
+    m_Sinks.state((int16_t)m_Number, m_Mask, m_PadState.buttons | (int)m_ExtraButtons, m_PadState.lt, m_PadState.rt,
+                  m_PadState.lsX, m_PadState.lsY, m_PadState.rsX, m_PadState.rsY);
+}
+
+void SteamDeckMotionLink::updatePadLocked(int pad, const PadTouch& touch)
+{
+    // As the Steam Controller (2026) driver's default "split pads": both pads on touchpad 0,
+    // the left pad as finger 0 in the left half, the right pad as finger 1 in the right half.
+    // A Vibepollo host emulating a Steam Controller splits them back into two pads.
+    if (!m_Sinks.touch) return;
+    const uint8_t number = (uint8_t)m_Number;
+    if (touch.touched) {
+        const float x = pad == 0 ? touch.x * 0.5f : 0.5f + touch.x * 0.5f;
+        const float now[3] = { x, touch.y, touch.pressure };
+        if (m_Touched[pad] && std::memcmp(now, m_LastTouch[pad], sizeof(now)) == 0) {
+            return;   // a resting finger: the firmware repeats the same position at 250 Hz
+        }
+        std::memcpy(m_LastTouch[pad], now, sizeof(now));
+        m_Sinks.touch(number, m_Touched[pad] ? TOUCH_MOVE : TOUCH_DOWN, 0, (uint32_t)pad, x, touch.y, touch.pressure);
+        m_Touched[pad] = true;
+        m_Stats.touchEvents++;
+    }
+    else if (m_Touched[pad]) {
+        m_Sinks.touch(number, TOUCH_UP, 0, (uint32_t)pad, 0.0f, 0.0f, 0.0f);
+        m_Touched[pad] = false;
+        m_Stats.touchEvents++;
+    }
 }
 
 void SteamDeckMotionLink::handleReport(const uint8_t* report, int length, uint64_t nowMs)
@@ -194,12 +350,20 @@ void SteamDeckMotionLink::handleReport(const uint8_t* report, int length, uint64
     }
     m_ImuOff = sample.imuOff;
     if (sample.imuOff) {
-        // Steam switched the IMU off. Zeros are not "lying still" (the accelerometer would read
-        // free fall), so nothing is forwarded until keepAliveDue() has switched it back on.
         m_Stats.imuOffReports++;
-        return;
     }
-    if (m_Number < 0 || m_Suppressed || !m_Sink) return;
+    if (m_Number < 0 || m_Suppressed) return;
+
+    if (m_Features.extras) {
+        // Buttons and pads are valid whether or not Steam has the IMU switched on.
+        setExtraButtonsLocked(sample.extraButtons);
+        updatePadLocked(0, sample.pads[0]);
+        updatePadLocked(1, sample.pads[1]);
+    }
+
+    // With the IMU off, zeros are not "lying still" (the accelerometer would read free fall), so
+    // no motion is forwarded until keepAliveDue() has switched it back on.
+    if (!m_Features.motion || sample.imuOff || !m_Sinks.motion) return;
 
     const uint8_t number = (uint8_t)m_Number;
     const uint16_t gyroPeriod = m_GyroPeriodMs[number];
@@ -211,7 +375,7 @@ void SteamDeckMotionLink::handleReport(const uint8_t* report, int length, uint64
         m_HaveLastGyro = true;
         m_GyroSent = true;
         m_Stats.gyroSent++;
-        m_Sink(number, MOTION_GYRO, sample.gyro[0], sample.gyro[1], sample.gyro[2]);
+        m_Sinks.motion(number, MOTION_GYRO, sample.gyro[0], sample.gyro[1], sample.gyro[2]);
     }
 
     const uint16_t accelPeriod = m_AccelPeriodMs[number];
@@ -222,14 +386,15 @@ void SteamDeckMotionLink::handleReport(const uint8_t* report, int length, uint64
         m_LastAccelMs = nowMs;
         m_HaveLastAccel = true;
         m_Stats.accelSent++;
-        m_Sink(number, MOTION_ACCEL, sample.accel[0], sample.accel[1], sample.accel[2]);
+        m_Sinks.motion(number, MOTION_ACCEL, sample.accel[0], sample.accel[1], sample.accel[2]);
     }
 }
 
 bool SteamDeckMotionLink::keepAliveDue(uint64_t nowMs)
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
-    if (!m_KeepImuOn || m_Number < 0 || (!m_GyroPeriodMs[m_Number] && !m_AccelPeriodMs[m_Number])) {
+    if (!m_Features.motion || !m_KeepImuOn || m_Number < 0 ||
+            (!m_GyroPeriodMs[m_Number] && !m_AccelPeriodMs[m_Number])) {
         return false;   // turned off, or nobody wants motion: leave the IMU to Steam
     }
     const uint64_t interval = m_ImuOff ? IMU_OFF_RETRY_MS : KEEP_ALIVE_MS;

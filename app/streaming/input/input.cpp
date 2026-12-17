@@ -4,6 +4,7 @@
 #include "settings/mappingmanager.h"
 #include "streaming/input/dualsensehaptics.h"
 #include "streaming/input/steamcontroller/steamcontrollerhost.h"
+#include "streaming/input/steamcontroller/steamcontrollerprotocol.h"
 #include "path.h"
 #include "utils.h"
 
@@ -271,18 +272,46 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
 
 #if HAVE_STEAM_DECK_MOTION
     static_assert(SteamDeckMotion::MOTION_ACCEL == LI_MOTION_TYPE_ACCEL &&
-                  SteamDeckMotion::MOTION_GYRO == LI_MOTION_TYPE_GYRO,
-                  "the Steam Deck motion module uses Moonlight's motion type values");
+                  SteamDeckMotion::MOTION_GYRO == LI_MOTION_TYPE_GYRO &&
+                  SteamDeckMotion::TOUCH_DOWN == LI_TOUCH_EVENT_DOWN &&
+                  SteamDeckMotion::TOUCH_UP == LI_TOUCH_EVENT_UP &&
+                  SteamDeckMotion::TOUCH_MOVE == LI_TOUCH_EVENT_MOVE,
+                  "the Steam Deck module uses Moonlight's motion and touch event values");
+    static_assert(SteamDeckMotion::PADDLE1 == PADDLE1_FLAG && SteamDeckMotion::PADDLE2 == PADDLE2_FLAG &&
+                  SteamDeckMotion::PADDLE3 == PADDLE3_FLAG && SteamDeckMotion::PADDLE4 == PADDLE4_FLAG &&
+                  SteamDeckMotion::TOUCHPAD_CLICK == TOUCHPAD_FLAG &&
+                  SteamDeckMotion::LEFT_STICK_TOUCH == LEFT_STICK_TOUCH_FLAG &&
+                  SteamDeckMotion::RIGHT_STICK_TOUCH == RIGHT_STICK_TOUCH_FLAG &&
+                  SteamDeckMotion::LEFT_PAD_CLICK == LEFT_PAD_CLICK_FLAG &&
+                  SteamDeckMotion::RIGHT_PAD_CLICK == RIGHT_PAD_CLICK_FLAG &&
+                  SteamDeckMotion::LEFT_TRIGGER_CLICK == LEFT_TRIGGER_CLICK_FLAG &&
+                  SteamDeckMotion::RIGHT_TRIGGER_CLICK == RIGHT_TRIGGER_CLICK_FLAG,
+                  "the Steam Deck module uses Moonlight's button flags and the Steam Controller extension's");
     // Started before initializeControllers() so Steam's pad for the Deck can be matched as
-    // it is announced. The reader thread calls the sink; LiSend* is safe from any thread.
+    // it is announced. The reader thread calls the sinks; LiSend* is safe from any thread.
     m_SteamDeckMotion = nullptr;
-    if (prefs.steamDeckMotion) {
-        m_SteamDeckMotion = new SteamDeckMotionRunner([](uint8_t controllerNumber, uint8_t motionType, float x, float y, float z) {
+    if (prefs.steamDeckMotion || prefs.steamDeckExtras) {
+        SteamDeckMotionLink::Features features;
+        features.motion = prefs.steamDeckMotion;
+        features.extras = prefs.steamDeckExtras;
+        SteamDeckMotionLink::Sinks sinks;
+        sinks.motion = [](uint8_t controllerNumber, uint8_t motionType, float x, float y, float z) {
             LiSendControllerMotionEvent(controllerNumber, motionType, x, y, z);
-        });
+        };
+        sinks.state = [](int16_t controllerNumber, int16_t activeGamepadMask, int buttonFlags, uint8_t leftTrigger,
+                         uint8_t rightTrigger, int16_t leftStickX, int16_t leftStickY, int16_t rightStickX,
+                         int16_t rightStickY) {
+            LiSendMultiControllerEvent(controllerNumber, activeGamepadMask, buttonFlags, leftTrigger, rightTrigger,
+                                       leftStickX, leftStickY, rightStickX, rightStickY);
+        };
+        sinks.touch = [](uint8_t controllerNumber, uint8_t eventType, uint8_t touchpadIndex, uint32_t pointerId,
+                         float x, float y, float pressure) {
+            LiSendControllerTouchEvent2(controllerNumber, eventType, touchpadIndex, pointerId, x, y, pressure);
+        };
+        m_SteamDeckMotion = new SteamDeckMotionRunner(features, sinks);
         // Set before any pad is attached: the reader only switches the IMU on for an attached pad.
         m_SteamDeckMotion->link().setKeepImuOn(prefs.steamDeckKeepImuOn);
-        if (!prefs.steamDeckKeepImuOn) {
+        if (prefs.steamDeckMotion && !prefs.steamDeckKeepImuOn) {
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                         "Steam Deck motion: not switching the IMU on; the Steam Input layout must keep the gyro on");
         }

@@ -23,9 +23,10 @@ struct GamepadState {
     // Owned by the Steam Controller (2026) driver, not SDL: controller stays null and the SDL
     // loops skip it; the slot only reserves the player index and the gamepad mask bit.
     bool steamOwned;
-    // Steam's virtual pad for the Deck's built-in controls: the gyro and accelerometer come
-    // from the Deck's real controller (steamdeck/steamdeckmotion.h), everything else from SDL.
-    bool deckMotion;
+    // Steam's virtual pad for the Deck's built-in controls: the gyro, accelerometer, back grips,
+    // trackpads and stick touch come from the Deck's real controller (steamdeck/steamdeckmotion.h),
+    // as enabled, everything else from SDL.
+    bool deckLink;
 
 #if !SDL_VERSION_ATLEAST(2, 0, 9)
     SDL_Haptic* haptic;
@@ -181,8 +182,13 @@ private:
 
     void updateSteamGamepadMask();
 
+    // LiSendMultiControllerEvent for the SDL pads, through the Steam Deck link when it adds extras.
+    void sendMultiControllerEvent(short controllerNumber, short activeGamepadMask, int buttonFlags,
+                                  unsigned char leftTrigger, unsigned char rightTrigger,
+                                  short leftStickX, short leftStickY, short rightStickX, short rightStickY);
+
 #if HAVE_STEAM_DECK_MOTION
-    void attachSteamDeckMotion(GamepadState* state);
+    void attachSteamDeck(GamepadState* state);
 #endif
 
 #if HAVE_STEAM_CONTROLLER_DRIVER

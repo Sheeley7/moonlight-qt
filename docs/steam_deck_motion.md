@@ -1,10 +1,15 @@
-# Steam Deck built-in gyro and accelerometer
+# Steam Deck built-in gyro, accelerometer, back grips and trackpads
 
 With **Settings → Controllers → "Steam Deck: send the built-in gyro and accelerometer"** on
 (`steamdeckmotion`, `--[no-]steam-deck-motion`; off by default), Moonlight adds the Deck's own
 IMU to the controller Steam Input gives it in Gaming Mode. The host sees one controller:
 buttons, sticks and triggers from Steam's virtual pad, exactly as the Steam Input layout maps
 them, plus the Deck's gyro and accelerometer.
+
+**"Steam Deck: send the back grips, trackpads and stick touch"** (`steamdeckextras`,
+`--[no-]steam-deck-extras`; off by default) adds the rest of what Steam's pad leaves out, the
+same way: see [Back grips, trackpads and stick touch](#back-grips-trackpads-and-stick-touch).
+The two options are independent.
 
 Code: `app/streaming/input/steamdeck/` (SDL-free core, SDL hidapi device and reader thread).
 Tests: `tests/steamdeckmotion/`.
@@ -54,12 +59,43 @@ In single-controller mode every pad is player 1. If a pad with a gyro of its own
 say) is also player 1, that pad keeps the motion and the Deck's is not sent, so two motion
 sources never mix.
 
+## Back grips, trackpads and stick touch
+
+With the extras option on, the same reader also takes from each state report what Steam's
+virtual pad does not carry, and sends it with the flags the Steam Controller (2026) driver uses
+(`docs/steam_controller.md`), so a host treats it the same way:
+
+| Deck | Sent as |
+|---|---|
+| R4, L4, R5, L5 | `PADDLE1`..`PADDLE4` (Xbox Elite order: upper right, upper left, lower right, lower left) |
+| Left / right pad click | `LEFT_PAD_CLICK_FLAG` / `RIGHT_PAD_CLICK_FLAG`, plus `TOUCHPAD_FLAG` |
+| L2 / R2 pulled fully (the firmware's digital trigger bits) | `LEFT_TRIGGER_CLICK_FLAG` / `RIGHT_TRIGGER_CLICK_FLAG` |
+| Left / right stick touched (capacitive) | `LEFT_STICK_TOUCH_FLAG` / `RIGHT_STICK_TOUCH_FLAG` |
+| Left / right trackpad touch, position, pressure | touchpad 0, finger 0 in the left half / finger 1 in the right half ("split pads") |
+
+The pad is announced with `LI_CCAP_TOUCHPAD | LI_CCAP_STICK_TOUCH | LI_CCAP_SC26_BUTTONS` and
+these button flags. A Vibepollo host with its virtual gamepad driver (VHF) then emulates a
+**Steam Controller**: two trackpads, back grips, stick touch and, with the motion option, the
+gyro, all of which Steam on the host can map. Other Sunshine-family hosts create a DualShock 4
+for a pad with a touchpad: both trackpads land on its touchpad halves and the grips are dropped.
+
+The extras are merged into the state Moonlight sends for Steam's pad: every state Moonlight sends
+for it carries the grips and clicks currently held, and a grip pressed on its own re-sends the
+pad's last state with the grip added, so the host always sees one consistent controller. Both
+happen under one lock, in order.
+
+**Set the Deck's Steam Input layout for Moonlight to leave the back grips and both trackpads
+unbound.** Otherwise Steam acts on them as well (the default layout makes the right trackpad a
+mouse), and the host gets them twice. The Steam and Quick Access buttons are never sent from the
+raw controller.
+
 ## Behaviour
 
-- With background gamepad input off, the gyro stops while the window is unfocused, like the
-  pad's buttons. A gyro that was moving gets one zero sample.
-- The Deck's motion keeps flowing while Steam's own overlay or Quick Access menu is open; only
-  the buttons are blocked by Steam there.
+- With background gamepad input off, the gyro and extras stop while the window is unfocused,
+  like the pad's buttons. A gyro that was moving gets one zero sample, touches are lifted and
+  held grips released.
+- The Deck's motion and extras keep flowing while Steam's own overlay or Quick Access menu is
+  open; only the buttons Steam's pad carries are blocked by Steam there.
 - The real controller is only read. The one write is the IMU setting, and only with the
   keep-alive option on: no lizard mode, trackpad or watchdog settings, no rumble. Rumble still
   goes to Steam's pad through SDL.
@@ -84,18 +120,23 @@ Sending controller arrival: player 0 type 4 caps 0x... buttons 0x...
 Steam Deck motion: 2500 reports (0 with the IMU off), sent 1000 gyro / 1000 accel, IMU on sent 10 times (0 failed), player 0
 ```
 
-`type 4` is `LI_CTYPE_STEAM`; the caps include `0x30` (accelerometer and gyro). The counters
-line repeats every 10 s while anything is sent. Others: `no Steam Deck controls found ... off
+`type 4` is `LI_CTYPE_STEAM`; the caps include `0x30` (accelerometer and gyro), and with the
+extras `0x1408` (touchpad, stick touch, Steam Controller buttons). With the extras the attach line
+names them, and a second counters line reads `Steam Deck extras: N grip/click/stick-touch
+changes, N trackpad events, player 0`. The counters lines repeat every 10 s while anything is
+sent. Others: `no Steam Deck controls found ... off
 for this session`, `cannot open ... check the hidraw permissions`, `several Steam virtual pads
 and no virtual gamepad info to tell which is the Deck`, `player N already has a pad with its
 own gyro`, and `... stopped answering; looking for the controls again`.
 
 ## Tests
 
-`tests/steamdeckmotion/tst_steamdeckmotion` runs the decoder (SDL's axis order and scaling),
-the IMU feature report (byte-identical to Dolphin's), pad matching, and the link's keep-alive,
-IMU-off recovery, rate decimation, focus, detach and per-player rate rules with a virtual
-clock. No SDL or device is needed:
+`tests/steamdeckmotion/tst_steamdeckmotion` runs the decoder (SDL's axis order and scaling,
+button bits and pad coordinates), the IMU feature report (byte-identical to Dolphin's), pad
+matching, the link's keep-alive, IMU-off recovery, rate decimation, focus, detach and
+per-player rate rules, and for the extras the button merging with Steam's pad state, the
+re-send rules, the split trackpads, and release on focus loss and detach, with a virtual clock.
+No SDL or device is needed:
 
 ```sh
 mkdir -p build/tests-steamdeckmotion && cd build/tests-steamdeckmotion

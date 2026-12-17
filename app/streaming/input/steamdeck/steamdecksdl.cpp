@@ -42,8 +42,8 @@ bool sendsStateReports(SDL_hid_device* device)
 
 }
 
-SteamDeckMotionRunner::SteamDeckMotionRunner(SteamDeckMotionLink::MotionSink sink)
-    : m_Link(std::move(sink))
+SteamDeckMotionRunner::SteamDeckMotionRunner(SteamDeckMotionLink::Features features, SteamDeckMotionLink::Sinks sinks)
+    : m_Link(features, std::move(sinks))
 {
     SteamDeckMotion::setLogFunction(sdlLog);
     if (SDL_hid_init() != 0) {
@@ -180,6 +180,11 @@ void SteamDeckMotionRunner::readLoop()
                             "IMU on sent %lu times (%lu failed), player %d",
                             s.reports, s.imuOffReports, s.gyroSent, s.accelSent, s.keepAlives,
                             s.keepAliveFailures, m_Link.controllerNumber());
+            }
+            if (s.buttonChanges || s.touchEvents) {
+                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                            "Steam Deck extras: %lu grip/click/stick-touch changes, %lu trackpad events, player %d",
+                            s.buttonChanges, s.touchEvents, m_Link.controllerNumber());
             }
         }
     }

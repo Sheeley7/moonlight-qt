@@ -246,6 +246,7 @@ public:
     Q_PROPERTY(bool steamControllerMotion MEMBER steamControllerMotion NOTIFY steamControllerChanged)
     Q_PROPERTY(bool steamDeckKeepImuOn MEMBER steamDeckKeepImuOn NOTIFY steamDeckMotionChanged)
     Q_PROPERTY(bool steamDeckMotion MEMBER steamDeckMotion NOTIFY steamDeckMotionChanged)
+    Q_PROPERTY(bool steamDeckExtras MEMBER steamDeckExtras NOTIFY steamDeckExtrasChanged)
     Q_PROPERTY(bool steamControllerSplitPads MEMBER steamControllerSplitPads NOTIFY steamControllerChanged)
     Q_PROPERTY(SteamControllerGrips steamControllerGrips MEMBER steamControllerGrips NOTIFY steamControllerChanged)
     Q_PROPERTY(int steamControllerRumbleHold MEMBER steamControllerRumbleHold NOTIFY steamControllerChanged)
@@ -333,6 +334,8 @@ public:
     bool steamDeckMotion;
     // Switch the Deck's IMU back on whenever Steam turns it off (fallback for the layout's gyro binding)
     bool steamDeckKeepImuOn;
+    // Steam Deck back grips, trackpads and stick touch on Steam's virtual pad (same module)
+    bool steamDeckExtras;
     bool steamControllerSplitPads;
     SteamControllerGrips steamControllerGrips;
     int steamControllerRumbleHold;   // ms a host rumble is held without a refresh; 0 = unlimited
@@ -395,6 +398,7 @@ signals:
     void captureSysKeysModeChanged();
     void steamControllerChanged();
     void steamDeckMotionChanged();
+    void steamDeckExtrasChanged();
     void keepAwakeChanged();
     void languageChanged();
     void rendererSelectionChanged();

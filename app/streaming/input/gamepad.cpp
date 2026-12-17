@@ -105,15 +105,15 @@ void SdlInputHandler::sendGamepadState(GamepadState* state)
         }
     }
 
-    LiSendMultiControllerEvent(state->index,
-                               m_GamepadMask,
-                               buttons,
-                               lt,
-                               rt,
-                               lsX,
-                               lsY,
-                               rsX,
-                               rsY);
+    sendMultiControllerEvent(state->index,
+                             m_GamepadMask,
+                             buttons,
+                             lt,
+                             rt,
+                             lsX,
+                             lsY,
+                             rsX,
+                             rsY);
 }
 
 void SdlInputHandler::sendGamepadBatteryState(GamepadState* state, SDL_JoystickPowerLevel level)
@@ -379,8 +379,8 @@ void SdlInputHandler::handleControllerButtonEvent(SDL_ControllerButtonEvent* eve
         SDL_PushEvent(&event);
 
         // Clear buttons down on this gamepad
-        LiSendMultiControllerEvent(state->index, m_GamepadMask,
-                                   0, 0, 0, 0, 0, 0, 0);
+        sendMultiControllerEvent(state->index, m_GamepadMask,
+                                 0, 0, 0, 0, 0, 0, 0);
         return;
     }
 
@@ -394,8 +394,8 @@ void SdlInputHandler::handleControllerButtonEvent(SDL_ControllerButtonEvent* eve
                                                             !Session::get()->getOverlayManager().isStatsEnabled());
 
         // Clear buttons down on this gamepad
-        LiSendMultiControllerEvent(state->index, m_GamepadMask,
-                                   0, 0, 0, 0, 0, 0, 0);
+        sendMultiControllerEvent(state->index, m_GamepadMask,
+                                 0, 0, 0, 0, 0, 0, 0);
         return;
     }
 
@@ -408,8 +408,8 @@ void SdlInputHandler::handleControllerButtonEvent(SDL_ControllerButtonEvent* eve
             !Session::get()->getOverlayManager().isTimingGraphEnabled());
 
         // Clear buttons down on this gamepad
-        LiSendMultiControllerEvent(state->index, m_GamepadMask,
-                                   0, 0, 0, 0, 0, 0, 0);
+        sendMultiControllerEvent(state->index, m_GamepadMask,
+                                 0, 0, 0, 0, 0, 0, 0);
         return;
     }
 
@@ -578,12 +578,23 @@ void SdlInputHandler::sendControllerArrival(GamepadState* state)
     uint8_t type = moonlightControllerType(state->controller);
 
 #if HAVE_STEAM_DECK_MOTION
-    if (state->deckMotion) {
-        // The gyro and accelerometer come from the Deck's own controller (steamdeckmotion.h).
-        capabilities |= LI_CCAP_ACCEL | LI_CCAP_GYRO;
+    if (state->deckLink && m_SteamDeckMotion != nullptr) {
+        const SteamDeckMotionLink::Features& deck = m_SteamDeckMotion->link().features();
+        if (deck.motion) {
+            // The gyro and accelerometer come from the Deck's own controller (steamdeckmotion.h).
+            capabilities |= LI_CCAP_ACCEL | LI_CCAP_GYRO;
+        }
+        if (deck.extras) {
+            // The back grips (paddles), both trackpads (split onto touchpad 0), the pad clicks,
+            // the triggers' full pull and stick touch, with the Steam Controller (2026) driver's
+            // flags. LI_CCAP_SC26_BUTTONS makes a Vibepollo host with its virtual gamepad driver
+            // emulate a Steam Controller; other hosts use the touchpad and drop the extensions.
+            capabilities |= LI_CCAP_TOUCHPAD | LI_CCAP_STICK_TOUCH | LI_CCAP_SC26_BUTTONS;
+            supportedButtonFlags |= SteamDeckMotion::EXTRA_BUTTONS;
+        }
         // Sunshine-family hosts turn an Xbox-type pad into an Xbox 360 controller before they
-        // look at motion, which would drop it. Announce what the Deck is, a Valve controller
-        // with an Xbox layout, so motion picks a DualShock 4 or DualSense on the host.
+        // look at motion or touchpads, which would drop them. Announce what the Deck is, a Valve
+        // controller with an Xbox layout, so the host picks a pad that can carry them.
         type = LI_CTYPE_STEAM;
     }
 #endif
@@ -604,9 +615,9 @@ void SdlInputHandler::sendControllerArrival(GamepadState* state)
 
 #if HAVE_STEAM_DECK_MOTION
 
-void SdlInputHandler::attachSteamDeckMotion(GamepadState* state)
+void SdlInputHandler::attachSteamDeck(GamepadState* state)
 {
-    state->deckMotion = false;
+    state->deckLink = false;
     if (m_SteamDeckMotion == nullptr || !m_SteamDeckMotion->available()) {
         return;
     }
@@ -616,9 +627,10 @@ void SdlInputHandler::attachSteamDeckMotion(GamepadState* state)
                                                                        SDL_GameControllerGetProduct(state->controller),
                                                                        hasGyro);
 
+    const SteamDeckMotionLink::Features& deck = m_SteamDeckMotion->link().features();
     GamepadState* current = nullptr;
     for (int i = 0; i < MAX_GAMEPADS; i++) {
-        if (&m_GamepadState[i] != state && m_GamepadState[i].controller != nullptr && m_GamepadState[i].deckMotion) {
+        if (&m_GamepadState[i] != state && m_GamepadState[i].controller != nullptr && m_GamepadState[i].deckLink) {
             current = &m_GamepadState[i];
         }
     }
@@ -626,9 +638,9 @@ void SdlInputHandler::attachSteamDeckMotion(GamepadState* state)
     if (kind == SteamDeckMotion::PadKind::Other) {
         // In single-controller mode every pad is player 1. A pad with a gyro of its own would
         // mix two motion sources there, so it takes over the motion.
-        if (hasGyro && current != nullptr && current->index == state->index) {
+        if (deck.motion && hasGyro && current != nullptr && current->index == state->index) {
             m_SteamDeckMotion->link().detach();
-            current->deckMotion = false;
+            current->deckLink = false;
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                         "Steam Deck motion: player %d now has a pad with its own gyro; the Deck's gyro is no longer sent",
                         state->index);
@@ -644,7 +656,7 @@ void SdlInputHandler::attachSteamDeckMotion(GamepadState* state)
         if (other == state || other->controller == nullptr) {
             continue;
         }
-        if (other->index == state->index && SDL_GameControllerHasSensor(other->controller, SDL_SENSOR_GYRO)) {
+        if (deck.motion && other->index == state->index && SDL_GameControllerHasSensor(other->controller, SDL_SENSOR_GYRO)) {
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                         "Steam Deck motion: player %d already has a pad with its own gyro; the Deck's gyro is not sent",
                         state->index);
@@ -664,16 +676,35 @@ void SdlInputHandler::attachSteamDeckMotion(GamepadState* state)
         }
     }
 
-    state->deckMotion = true;
+    state->deckLink = true;
     m_SteamDeckMotion->link().attach((uint8_t)state->index);
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                "Steam Deck motion: player %d gets the Deck's gyro and accelerometer (%s)",
+                "Steam Deck motion: player %d gets the Deck's %s (%s)",
                 state->index,
+                deck.motion && deck.extras ? "gyro, accelerometer, back grips, trackpads and stick touch" :
+                deck.motion ? "gyro and accelerometer" : "back grips, trackpads and stick touch",
                 kind == SteamDeckMotion::PadKind::DeckControls ? "Steam's pad for the Deck's controls" :
                                                                  "the only Steam virtual pad");
 }
 
 #endif
+
+void SdlInputHandler::sendMultiControllerEvent(short controllerNumber, short activeGamepadMask, int buttonFlags,
+                                               unsigned char leftTrigger, unsigned char rightTrigger,
+                                               short leftStickX, short leftStickY, short rightStickX, short rightStickY)
+{
+#if HAVE_STEAM_DECK_MOTION
+    // The link adds the Deck's held grips and clicks to its pad's state and remembers it, so a
+    // grip pressed on its own is sent with the buttons Steam's pad is holding.
+    if (m_SteamDeckMotion != nullptr && m_SteamDeckMotion->link().features().extras) {
+        m_SteamDeckMotion->link().sendPadState(controllerNumber, activeGamepadMask, buttonFlags, leftTrigger,
+                                               rightTrigger, leftStickX, leftStickY, rightStickX, rightStickY);
+        return;
+    }
+#endif
+    LiSendMultiControllerEvent(controllerNumber, activeGamepadMask, buttonFlags, leftTrigger, rightTrigger,
+                               leftStickX, leftStickY, rightStickX, rightStickY);
+}
 
 void SdlInputHandler::initializeControllers()
 {
@@ -861,7 +892,7 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
 
 #if HAVE_STEAM_DECK_MOTION
         // Before the arrival below, which announces the motion this decides on.
-        attachSteamDeckMotion(state);
+        attachSteamDeck(state);
 #endif
 
         // Add this gamepad to the gamepad mask
@@ -909,10 +940,10 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
 
             if (state->hapticsAttached) DualSenseHaptics::detach(state->index);
 #if HAVE_STEAM_DECK_MOTION
-            if (state->deckMotion && m_SteamDeckMotion != nullptr) {
+            if (state->deckLink && m_SteamDeckMotion != nullptr) {
                 m_SteamDeckMotion->link().detach();
                 SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                            "Steam Deck motion: player %d's pad is gone; the gyro is no longer sent",
+                            "Steam Deck motion: player %d's pad is gone; the Deck's inputs are no longer sent",
                             state->index);
             }
 #endif
@@ -939,8 +970,8 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
                         state->index);
 
             // Send a final event to let the PC know this gamepad is gone
-            LiSendMultiControllerEvent(state->index, m_GamepadMask,
-                                       0, 0, 0, 0, 0, 0, 0);
+            sendMultiControllerEvent(state->index, m_GamepadMask,
+                                     0, 0, 0, 0, 0, 0, 0);
 
             // Clear all remaining state from this slot
             SDL_memset(state, 0, sizeof(*state));
@@ -1338,6 +1369,12 @@ void SdlInputHandler::updateSteamGamepadMask()
 {
 #if HAVE_STEAM_CONTROLLER_DRIVER
     SteamControllerHost::setActiveGamepadMask((uint16_t)m_GamepadMask);
+#endif
+#if HAVE_STEAM_DECK_MOTION
+    // A grip pressed on its own re-sends the Deck pad's state with the current mask.
+    if (m_SteamDeckMotion != nullptr) {
+        m_SteamDeckMotion->link().setGamepadMask((int16_t)m_GamepadMask);
+    }
 #endif
 }
 
