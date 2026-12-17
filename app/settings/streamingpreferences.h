@@ -244,6 +244,8 @@ public:
     Q_PROPERTY(CaptureSysKeysMode captureSysKeysMode MEMBER captureSysKeysMode NOTIFY captureSysKeysModeChanged)
     Q_PROPERTY(bool steamControllerDriver MEMBER steamControllerDriver NOTIFY steamControllerChanged)
     Q_PROPERTY(bool steamControllerMotion MEMBER steamControllerMotion NOTIFY steamControllerChanged)
+    Q_PROPERTY(bool steamDeckKeepImuOn MEMBER steamDeckKeepImuOn NOTIFY steamDeckMotionChanged)
+    Q_PROPERTY(bool steamDeckMotion MEMBER steamDeckMotion NOTIFY steamDeckMotionChanged)
     Q_PROPERTY(bool steamControllerSplitPads MEMBER steamControllerSplitPads NOTIFY steamControllerChanged)
     Q_PROPERTY(SteamControllerGrips steamControllerGrips MEMBER steamControllerGrips NOTIFY steamControllerChanged)
     Q_PROPERTY(int steamControllerRumbleHold MEMBER steamControllerRumbleHold NOTIFY steamControllerChanged)
@@ -327,6 +329,10 @@ public:
     // Steam Controller (2026) over USB cable / wireless puck (app/streaming/input/steamcontroller)
     bool steamControllerDriver;
     bool steamControllerMotion;
+    // Steam Deck built-in gyro/accelerometer on Steam's virtual pad (app/streaming/input/steamdeck)
+    bool steamDeckMotion;
+    // Switch the Deck's IMU back on whenever Steam turns it off (fallback for the layout's gyro binding)
+    bool steamDeckKeepImuOn;
     bool steamControllerSplitPads;
     SteamControllerGrips steamControllerGrips;
     int steamControllerRumbleHold;   // ms a host rumble is held without a refresh; 0 = unlimited
@@ -388,6 +394,7 @@ signals:
     void swapFaceButtonsChanged();
     void captureSysKeysModeChanged();
     void steamControllerChanged();
+    void steamDeckMotionChanged();
     void keepAwakeChanged();
     void languageChanged();
     void rendererSelectionChanged();

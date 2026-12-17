@@ -9,6 +9,7 @@
 #include "streaming/input/gamepadstickmerge.h"
 #include "streaming/input/rumbleroute.h"
 #include "streaming/input/steamcontroller/steamcontrollerhost.h"
+#include "streaming/input/steamdeck/steamdeckmotion.h"
 
 #include <vector>
 
@@ -576,6 +577,17 @@ void SdlInputHandler::sendControllerArrival(GamepadState* state)
 
     uint8_t type = moonlightControllerType(state->controller);
 
+#if HAVE_STEAM_DECK_MOTION
+    if (state->deckMotion) {
+        // The gyro and accelerometer come from the Deck's own controller (steamdeckmotion.h).
+        capabilities |= LI_CCAP_ACCEL | LI_CCAP_GYRO;
+        // Sunshine-family hosts turn an Xbox-type pad into an Xbox 360 controller before they
+        // look at motion, which would drop it. Announce what the Deck is, a Valve controller
+        // with an Xbox layout, so motion picks a DualShock 4 or DualSense on the host.
+        type = LI_CTYPE_STEAM;
+    }
+#endif
+
     if (state->hapticsAttached) capabilities |= LI_CCAP_HAPTICS_PCM;
     const uint64_t speakerOwner = DualSenseHaptics::speakerOwner(state->index);
     if (state->speakerPcmAttached && speakerOwner && type == LI_CTYPE_PS)
@@ -589,6 +601,79 @@ void SdlInputHandler::sendControllerArrival(GamepadState* state)
     Q_UNUSED(state);
 #endif
 }
+
+#if HAVE_STEAM_DECK_MOTION
+
+void SdlInputHandler::attachSteamDeckMotion(GamepadState* state)
+{
+    state->deckMotion = false;
+    if (m_SteamDeckMotion == nullptr || !m_SteamDeckMotion->available()) {
+        return;
+    }
+
+    const bool hasGyro = SDL_GameControllerHasSensor(state->controller, SDL_SENSOR_GYRO);
+    const SteamDeckMotion::PadKind kind = SteamDeckMotion::classifyPad(SDL_GameControllerGetVendor(state->controller),
+                                                                       SDL_GameControllerGetProduct(state->controller),
+                                                                       hasGyro);
+
+    GamepadState* current = nullptr;
+    for (int i = 0; i < MAX_GAMEPADS; i++) {
+        if (&m_GamepadState[i] != state && m_GamepadState[i].controller != nullptr && m_GamepadState[i].deckMotion) {
+            current = &m_GamepadState[i];
+        }
+    }
+
+    if (kind == SteamDeckMotion::PadKind::Other) {
+        // In single-controller mode every pad is player 1. A pad with a gyro of its own would
+        // mix two motion sources there, so it takes over the motion.
+        if (hasGyro && current != nullptr && current->index == state->index) {
+            m_SteamDeckMotion->link().detach();
+            current->deckMotion = false;
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Steam Deck motion: player %d now has a pad with its own gyro; the Deck's gyro is no longer sent",
+                        state->index);
+        }
+        return;
+    }
+    if (current != nullptr) {
+        return;   // already on Steam's pad for the Deck
+    }
+
+    for (int i = 0; i < MAX_GAMEPADS; i++) {
+        const GamepadState* other = &m_GamepadState[i];
+        if (other == state || other->controller == nullptr) {
+            continue;
+        }
+        if (other->index == state->index && SDL_GameControllerHasSensor(other->controller, SDL_SENSOR_GYRO)) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Steam Deck motion: player %d already has a pad with its own gyro; the Deck's gyro is not sent",
+                        state->index);
+            return;
+        }
+        // Without Steam's virtual gamepad info SDL cannot tell which controller a virtual pad
+        // stands for. Take one only when it is the only Steam virtual pad (the Deck's own).
+        if (kind == SteamDeckMotion::PadKind::SteamVirtualGamepad &&
+                SteamDeckMotion::classifyPad(SDL_GameControllerGetVendor(other->controller),
+                                             SDL_GameControllerGetProduct(other->controller),
+                                             SDL_GameControllerHasSensor(other->controller, SDL_SENSOR_GYRO)) ==
+                    SteamDeckMotion::PadKind::SteamVirtualGamepad) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Steam Deck motion: several Steam virtual pads and no virtual gamepad info to tell which is the Deck; "
+                        "the Deck's gyro is not sent");
+            return;
+        }
+    }
+
+    state->deckMotion = true;
+    m_SteamDeckMotion->link().attach((uint8_t)state->index);
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Steam Deck motion: player %d gets the Deck's gyro and accelerometer (%s)",
+                state->index,
+                kind == SteamDeckMotion::PadKind::DeckControls ? "Steam's pad for the Deck's controls" :
+                                                                 "the only Steam virtual pad");
+}
+
+#endif
 
 void SdlInputHandler::initializeControllers()
 {
@@ -774,6 +859,11 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
         state->speakerPcmAttached =
             DualSenseHaptics::speakerReady(state->index);
 
+#if HAVE_STEAM_DECK_MOTION
+        // Before the arrival below, which announces the motion this decides on.
+        attachSteamDeckMotion(state);
+#endif
+
         // Add this gamepad to the gamepad mask
         if (m_MultiController) {
             // NB: Don't assert that it's unset here because we will already
@@ -818,6 +908,14 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
             }
 
             if (state->hapticsAttached) DualSenseHaptics::detach(state->index);
+#if HAVE_STEAM_DECK_MOTION
+            if (state->deckMotion && m_SteamDeckMotion != nullptr) {
+                m_SteamDeckMotion->link().detach();
+                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                            "Steam Deck motion: player %d's pad is gone; the gyro is no longer sent",
+                            state->index);
+            }
+#endif
             SDL_GameControllerClose(state->controller);
 
 #if !SDL_VERSION_ATLEAST(2, 0, 9)
@@ -1020,6 +1118,13 @@ void SdlInputHandler::setMotionEventState(uint16_t controllerNumber, uint8_t mot
 #if HAVE_STEAM_CONTROLLER_DRIVER
     // A Steam Controller (2026) slot decimates its 250 Hz IMU to this rate itself.
     SteamControllerHost::setMotionEventState(controllerNumber, motionType, reportRateHz);
+#endif
+
+#if HAVE_STEAM_DECK_MOTION
+    // Remembered per controller number; it applies when the Deck's pad is this player.
+    if (m_SteamDeckMotion != nullptr) {
+        m_SteamDeckMotion->link().setRate(controllerNumber, motionType, reportRateHz);
+    }
 #endif
 
 #if SDL_VERSION_ATLEAST(2, 0, 14)

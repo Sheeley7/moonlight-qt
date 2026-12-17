@@ -268,10 +268,36 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
         m_SteamController = new SteamControllerRunner(config, prefs.steamControllerRumbleHold, m_SteamHost);
     }
 #endif
+
+#if HAVE_STEAM_DECK_MOTION
+    static_assert(SteamDeckMotion::MOTION_ACCEL == LI_MOTION_TYPE_ACCEL &&
+                  SteamDeckMotion::MOTION_GYRO == LI_MOTION_TYPE_GYRO,
+                  "the Steam Deck motion module uses Moonlight's motion type values");
+    // Started before initializeControllers() so Steam's pad for the Deck can be matched as
+    // it is announced. The reader thread calls the sink; LiSend* is safe from any thread.
+    m_SteamDeckMotion = nullptr;
+    if (prefs.steamDeckMotion) {
+        m_SteamDeckMotion = new SteamDeckMotionRunner([](uint8_t controllerNumber, uint8_t motionType, float x, float y, float z) {
+            LiSendControllerMotionEvent(controllerNumber, motionType, x, y, z);
+        });
+        // Set before any pad is attached: the reader only switches the IMU on for an attached pad.
+        m_SteamDeckMotion->link().setKeepImuOn(prefs.steamDeckKeepImuOn);
+        if (!prefs.steamDeckKeepImuOn) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Steam Deck motion: not switching the IMU on; the Steam Input layout must keep the gyro on");
+        }
+    }
+#endif
 }
 
 SdlInputHandler::~SdlInputHandler()
 {
+#if HAVE_STEAM_DECK_MOTION
+    // Stop the reader thread while the connection is still up (this precedes LiStopConnection()).
+    delete m_SteamDeckMotion;
+    m_SteamDeckMotion = nullptr;
+#endif
+
 #if HAVE_STEAM_CONTROLLER_DRIVER
     // Nothing more goes to the host from the driver threads, then the stop sequence (motors
     // off, lizard mode back on) runs before the devices close. This precedes LiStopConnection().
@@ -430,6 +456,14 @@ void SdlInputHandler::notifyFocusLost()
         SteamControllerHost::notifyWindowFocus(false, m_BackgroundGamepad);
     }
 #endif
+
+#if HAVE_STEAM_DECK_MOTION
+    // The Deck's motion follows its SDL pad: with background input off, SDL stops the pad's
+    // events while unfocused, so the gyro stops too (a moving gyro gets one zero sample).
+    if (m_SteamDeckMotion != nullptr) {
+        m_SteamDeckMotion->link().setSuppressed(!m_BackgroundGamepad);
+    }
+#endif
 }
 
 void SdlInputHandler::notifyFocusGained()
@@ -437,6 +471,11 @@ void SdlInputHandler::notifyFocusGained()
 #if HAVE_STEAM_CONTROLLER_DRIVER
     if (m_SteamHost != nullptr) {
         SteamControllerHost::notifyWindowFocus(true, m_BackgroundGamepad);
+    }
+#endif
+#if HAVE_STEAM_DECK_MOTION
+    if (m_SteamDeckMotion != nullptr) {
+        m_SteamDeckMotion->link().setSuppressed(false);
     }
 #endif
 }
